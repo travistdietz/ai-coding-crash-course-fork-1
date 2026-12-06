@@ -26,6 +26,10 @@ export async function loader({ request }: Route.LoaderArgs) {
     });
   }
 
+  return loadStudentDashboard(currentUserId);
+}
+
+function loadStudentDashboard(currentUserId: number) {
   const enrolledCourses = getUserEnrolledCourses(currentUserId);
 
   const coursesWithProgress = enrolledCourses.map((enrollment) => {
@@ -102,7 +106,13 @@ export function HydrateFallback() {
 }
 
 export default function Dashboard({ loaderData }: Route.ComponentProps) {
-  const { inProgressCourses, completedCourses } = loaderData;
+  return <StudentDashboard {...loaderData} />;
+}
+
+function StudentDashboard({
+  inProgressCourses,
+  completedCourses,
+}: ReturnType<typeof loadStudentDashboard>) {
   const totalCourses = inProgressCourses.length + completedCourses.length;
 
   return (
