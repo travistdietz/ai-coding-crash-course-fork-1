@@ -20,6 +20,9 @@ import {
   getTotalActiveStudents,
   getRevenueByCountry,
   getEnrollmentTrend,
+  getCompletionRate,
+  getRatingSummary,
+  getQuizStats,
   type AnalyticsWindow,
 } from "./analyticsService";
 import { parseAnalyticsRange, type AnalyticsRange } from "~/lib/analytics";
@@ -117,6 +120,49 @@ function teamPurchase(
     enroll(courseId, at, member.id);
   });
   return bought;
+}
+
+function completedEnrollment(courseId: number, userId: number) {
+  return testDb
+    .insert(schema.enrollments)
+    .values({ userId, courseId, enrolledAt: BEFORE_WEEK, completedAt: IN_WEEK })
+    .returning()
+    .get();
+}
+
+function rateCourse(courseId: number, rating: number, userId: number) {
+  testDb.insert(schema.courseRatings).values({ userId, courseId, rating }).run();
+}
+
+/** A quiz on a new lesson in a new module of `courseId`, placed at `position` in both. */
+function createQuiz(courseId: number, title: string, position = 1) {
+  const mod = testDb
+    .insert(schema.modules)
+    .values({ courseId, title: `Module ${title}`, position })
+    .returning()
+    .get();
+  const lesson = testDb
+    .insert(schema.lessons)
+    .values({ moduleId: mod.id, title: `Lesson ${title}`, position: 1 })
+    .returning()
+    .get();
+  return testDb
+    .insert(schema.quizzes)
+    .values({ lessonId: lesson.id, title, passingScore: 0.7 })
+    .returning()
+    .get();
+}
+
+function attempt(
+  quizId: number,
+  score: number,
+  attemptedAt: string,
+  userId: number = base.user.id
+) {
+  testDb
+    .insert(schema.quizAttempts)
+    .values({ userId, quizId, score, passed: score >= 0.7, attemptedAt })
+    .run();
 }
 
 /** A hand-built window, 2026-06-08T12:00Z → 2026-06-15T12:00Z, with mid-day edges for boundary tests. */
@@ -536,6 +582,195 @@ describe("analyticsService", () => {
 
       expect(dashboard({ range: "7d" }).businessHealth.totalActiveStudents).toBe(1);
       expect(dashboard({ range: "all" }).businessHealth.totalActiveStudents).toBe(1);
+    });
+  });
+
+  describe("teaching quality metrics", () => {
+    describe("getCompletionRate", () => {
+      it("divides completed enrollments by all enrollments, across all time", () => {
+        const archived = createCourse("archived", {
+          status: schema.CourseStatus.Archived,
+        });
+        completedEnrollment(base.course.id, base.user.id);
+        enroll(base.course.id, "2020-01-01T00:00:00.000Z", createStudent("a@example.com").id);
+        enroll(base.course.id, IN_WEEK, createStudent("b@example.com").id);
+        completedEnrollment(archived.id, createStudent("c@example.com").id);
+
+        expect(getCompletionRate(base.instructor.id, null)).toEqual({
+          completed: 2,
+          total: 4,
+          rate: 0.5,
+        });
+        expect(getCompletionRate(base.instructor.id, base.course.id)).toEqual({
+          completed: 1,
+          total: 3,
+          rate: 0.333,
+        });
+      });
+
+      it("returns a null rate when there are no enrollments", () => {
+        expect(getCompletionRate(base.instructor.id, null)).toEqual({
+          completed: 0,
+          total: 0,
+          rate: null,
+        });
+      });
+
+      it("excludes draft courses and other instructors' courses", () => {
+        const draft = createCourse("draft", { status: schema.CourseStatus.Draft });
+        const theirs = createCourse("theirs", {
+          instructorId: createInstructor("other@example.com").id,
+        });
+        completedEnrollment(draft.id, base.user.id);
+        completedEnrollment(theirs.id, base.user.id);
+        enroll(base.course.id, IN_WEEK);
+
+        expect(getCompletionRate(base.instructor.id, null)).toEqual({
+          completed: 0,
+          total: 1,
+          rate: 0,
+        });
+      });
+    });
+
+    describe("getRatingSummary", () => {
+      it("returns the average to one decimal and a full 1–5 distribution with zeros", () => {
+        const archived = createCourse("archived", {
+          status: schema.CourseStatus.Archived,
+        });
+        rateCourse(base.course.id, 5, base.user.id);
+        rateCourse(base.course.id, 4, createStudent("a@example.com").id);
+        rateCourse(archived.id, 4, createStudent("b@example.com").id);
+
+        expect(getRatingSummary(base.instructor.id, null)).toEqual({
+          average: 4.3,
+          count: 3,
+          distribution: [
+            { stars: 1, count: 0 },
+            { stars: 2, count: 0 },
+            { stars: 3, count: 0 },
+            { stars: 4, count: 2 },
+            { stars: 5, count: 1 },
+          ],
+        });
+        expect(getRatingSummary(base.instructor.id, archived.id)).toMatchObject({
+          average: 4,
+          count: 1,
+        });
+      });
+
+      it("returns a null average and zero counts when there are no ratings", () => {
+        expect(getRatingSummary(base.instructor.id, null)).toEqual({
+          average: null,
+          count: 0,
+          distribution: [1, 2, 3, 4, 5].map((stars) => ({ stars, count: 0 })),
+        });
+      });
+
+      it("excludes draft courses and other instructors' courses", () => {
+        const draft = createCourse("draft", { status: schema.CourseStatus.Draft });
+        const theirs = createCourse("theirs", {
+          instructorId: createInstructor("other@example.com").id,
+        });
+        rateCourse(draft.id, 1, base.user.id);
+        rateCourse(theirs.id, 1, base.user.id);
+        rateCourse(base.course.id, 3, base.user.id);
+
+        expect(getRatingSummary(base.instructor.id, null)).toMatchObject({
+          average: 3,
+          count: 1,
+        });
+      });
+    });
+
+    describe("getQuizStats", () => {
+      it("reports attempts, average score and pass rate across passing, failing and retried attempts", () => {
+        const quiz = createQuiz(base.course.id, "Basics");
+        const second = createStudent("second@example.com").id;
+        attempt(quiz.id, 0.5, IN_WEEK); // fail, then retry and pass
+        attempt(quiz.id, 0.9, IN_WEEK);
+        attempt(quiz.id, 1, IN_WEEK, second);
+        attempt(quiz.id, 0.2, BEFORE_WEEK, second); // outside the window
+
+        expect(getQuizStats(base.instructor.id, null, WEEK)).toEqual([
+          {
+            quizId: quiz.id,
+            quizTitle: "Basics",
+            courseId: base.course.id,
+            courseTitle: "Test Course",
+            attemptCount: 3,
+            averageScore: 0.8,
+            passRate: 0.667,
+          },
+        ]);
+      });
+
+      it("lists quizzes with no attempts in the window, with null average and pass rate", () => {
+        const quiz = createQuiz(base.course.id, "Unattempted");
+        attempt(quiz.id, 1, BEFORE_WEEK);
+
+        expect(getQuizStats(base.instructor.id, null, WEEK)).toEqual([
+          expect.objectContaining({
+            quizId: quiz.id,
+            attemptCount: 0,
+            averageScore: null,
+            passRate: null,
+          }),
+        ]);
+      });
+
+      it("includes attempts exactly at the window's boundaries only", () => {
+        const quiz = createQuiz(base.course.id, "Edges");
+        attempt(quiz.id, 0, "2026-06-08T11:59:59.999Z");
+        attempt(quiz.id, 1, WEEK.start);
+        attempt(quiz.id, 0.5, WEEK.end);
+        attempt(quiz.id, 0, "2026-06-15T12:00:00.001Z");
+
+        expect(getQuizStats(base.instructor.id, null, WEEK)[0]).toMatchObject({
+          attemptCount: 2,
+          averageScore: 0.75,
+          passRate: 0.5,
+        });
+      });
+
+      it("lists every eligible course's quizzes in course and curriculum order, or one course's only", () => {
+        const archived = createCourse("archived", {
+          status: schema.CourseStatus.Archived,
+        });
+        const later = createQuiz(base.course.id, "Later", 2);
+        const earlier = createQuiz(base.course.id, "Earlier", 1);
+        const archivedQuiz = createQuiz(archived.id, "Archived quiz");
+        const draft = createCourse("draft", { status: schema.CourseStatus.Draft });
+        createQuiz(draft.id, "Draft quiz");
+        const theirs = createCourse("theirs", {
+          instructorId: createInstructor("other@example.com").id,
+        });
+        createQuiz(theirs.id, "Their quiz");
+
+        expect(
+          getQuizStats(base.instructor.id, null, WEEK).map((q) => q.quizId)
+        ).toEqual([archivedQuiz.id, earlier.id, later.id]);
+        expect(
+          getQuizStats(base.instructor.id, base.course.id, WEEK).map((q) => q.quizId)
+        ).toEqual([earlier.id, later.id]);
+      });
+    });
+
+    it("composes the teaching quality metrics, with only the quiz table following the range", () => {
+      const quiz = createQuiz(base.course.id, "Basics");
+      completedEnrollment(base.course.id, base.user.id);
+      rateCourse(base.course.id, 5, base.user.id);
+      attempt(quiz.id, 1, "2026-06-01T00:00:00.000Z");
+
+      const month = dashboard({ range: "30d" }).teachingQuality;
+      const week = dashboard({ range: "7d" }).teachingQuality;
+
+      expect(month.completionRate).toEqual({ completed: 1, total: 1, rate: 1 });
+      expect(week.completionRate).toEqual(month.completionRate);
+      expect(month.ratings.average).toBe(5);
+      expect(week.ratings).toEqual(month.ratings);
+      expect(month.quizzes[0].attemptCount).toBe(1);
+      expect(week.quizzes[0].attemptCount).toBe(0);
     });
   });
 

@@ -24,6 +24,16 @@ export function formatUsd(cents: number): string {
   return USD.format(cents / 100);
 }
 
+const PERCENT = new Intl.NumberFormat("en-US", {
+  style: "percent",
+  maximumFractionDigits: 1,
+});
+
+/** A fraction in [0, 1] as a percentage, e.g. 0.333 → "33.3%". */
+export function formatPercent(fraction: number): string {
+  return PERCENT.format(fraction);
+}
+
 /** Whole days between an ISO timestamp and now. Negative values clamp to 0. */
 export function daysSince(iso: string): number {
   const elapsed = Date.now() - new Date(iso).getTime();

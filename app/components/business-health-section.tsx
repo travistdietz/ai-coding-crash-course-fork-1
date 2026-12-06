@@ -10,6 +10,7 @@ import {
   ChartTooltipContent,
   type ChartConfig,
 } from "~/components/ui/chart";
+import { StatTile } from "~/components/stat-tile";
 import { formatUsd } from "~/lib/utils";
 
 // Only types come from analyticsService: a runtime import would pull the
@@ -126,20 +127,6 @@ export function BusinessHealthSection({
         </Card>
       </div>
     </section>
-  );
-}
-
-function StatTile({ label, value, note }: { label: string; value: string; note?: string }) {
-  return (
-    <Card className="gap-2">
-      <CardHeader>
-        <CardDescription>{label}</CardDescription>
-      </CardHeader>
-      <CardContent>
-        <div className="text-2xl font-semibold tabular-nums">{value}</div>
-        {note && <p className="mt-1 text-xs text-muted-foreground">{note}</p>}
-      </CardContent>
-    </Card>
   );
 }
 

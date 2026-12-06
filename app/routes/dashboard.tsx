@@ -27,6 +27,7 @@ import { Skeleton } from "~/components/ui/skeleton";
 import { AlertTriangle, BarChart3, BookOpen, CheckCircle2, GraduationCap, PlayCircle } from "lucide-react";
 import { CourseImage } from "~/components/course-image";
 import { BusinessHealthSection } from "~/components/business-health-section";
+import { TeachingQualitySection } from "~/components/teaching-quality-section";
 import { data, isRouteErrorResponse } from "react-router";
 
 export function meta() {
@@ -183,6 +184,7 @@ function InstructorDashboard({
   range,
   window: analyticsWindow,
   businessHealth,
+  teachingQuality,
 }: ReturnType<typeof getInstructorDashboard>) {
   const [, setSearchParams] = useSearchParams();
 
@@ -271,21 +273,10 @@ function InstructorDashboard({
             businessHealth={businessHealth}
             bucket={analyticsWindow.bucket}
           />
-          <AnalyticsPlaceholder title="Teaching quality" />
+          <TeachingQualitySection teachingQuality={teachingQuality} />
         </div>
       )}
     </div>
-  );
-}
-
-function AnalyticsPlaceholder({ title }: { title: string }) {
-  return (
-    <section>
-      <h2 className="mb-4 text-xl font-semibold">{title}</h2>
-      <div className="rounded-lg border border-dashed p-8 text-center text-sm text-muted-foreground">
-        Placeholder: {title.toLowerCase()} metrics are coming soon.
-      </div>
-    </section>
   );
 }
 

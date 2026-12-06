@@ -13,7 +13,19 @@ import {
 } from "drizzle-orm";
 import type { SQLiteColumn } from "drizzle-orm/sqlite-core";
 import { db } from "~/db";
-import { courses, CourseStatus, enrollments, purchases } from "~/db/schema";
+import {
+  courseRatings,
+  courses,
+  CourseStatus,
+  enrollments,
+  lessons,
+  modules,
+  purchases,
+  quizAttempts,
+  quizzes,
+} from "~/db/schema";
+import { MAX_RATING, MIN_RATING } from "~/lib/ratings";
+import { toCourseRatingSummary } from "~/services/courseRatingService";
 import { type AnalyticsRange } from "~/lib/analytics";
 
 // ─── Analytics Service ───
@@ -21,7 +33,8 @@ import { type AnalyticsRange } from "~/lib/analytics";
 // it resolves the scope (eligible courses, ownership, date window) and later
 // calls the independent metric functions below, each of which can also be
 // called on its own with the same scope (instructor, optional course, window).
-// Windows are inclusive at both ends; money is in USD cents.
+// Windows are inclusive at both ends; money is in USD cents; rates and quiz
+// scores are fractions in [0, 1], rounded to 3 decimals (0.1%).
 // Uses positional parameters (project convention).
 
 export type AnalyticsBucket = "day" | "week";
@@ -100,6 +113,11 @@ export function getInstructorDashboard(
       totalActiveStudents: getTotalActiveStudents(instructorId, courseId),
       revenueByCountry: getRevenueByCountry(instructorId, courseId, window),
       enrollmentTrend: getEnrollmentTrend(instructorId, courseId, window),
+    },
+    teachingQuality: {
+      completionRate: getCompletionRate(instructorId, courseId),
+      ratings: getRatingSummary(instructorId, courseId),
+      quizzes: getQuizStats(instructorId, courseId, window),
     },
   };
 }
@@ -292,4 +310,112 @@ function startOfBucket(date: Date, bucket: AnalyticsBucket): Date {
     day.setUTCDate(day.getUTCDate() - daysSinceMonday);
   }
   return day;
+}
+
+// ─── Teaching quality metrics ───
+
+/** A SQL fraction rounded to 0.1%, matching how the dashboard displays it. */
+function roundedFraction(expression: SQL) {
+  return sql<number | null>`round(${expression}, 3)`;
+}
+
+/** Completed enrollments ÷ all enrollments, all time. `rate` is null with no enrollments. */
+export function getCompletionRate(
+  instructorId: number,
+  courseId: number | null
+) {
+  return db
+    .select({
+      completed: sql<number>`count(${enrollments.completedAt})`,
+      total: count(),
+      rate: roundedFraction(sql`avg(${enrollments.completedAt} is not null)`),
+    })
+    .from(enrollments)
+    .where(inArray(enrollments.courseId, scopedCourseIds(instructorId, courseId)))
+    .get()!;
+}
+
+/**
+ * Average stars (1dp) and the count for every star value, all time. The
+ * average is null and every count is zero when there are no ratings.
+ */
+export function getRatingSummary(
+  instructorId: number,
+  courseId: number | null
+) {
+  const inScope = inArray(
+    courseRatings.courseId,
+    scopedCourseIds(instructorId, courseId)
+  );
+
+  const overall = db
+    .select({
+      average: sql<number | null>`avg(${courseRatings.rating})`,
+      count: count(),
+    })
+    .from(courseRatings)
+    .where(inScope)
+    .get()!;
+
+  const rows = db
+    .select({ stars: courseRatings.rating, count: count() })
+    .from(courseRatings)
+    .where(inScope)
+    .groupBy(courseRatings.rating)
+    .all();
+  const counts = new Map(rows.map((r) => [r.stars, r.count]));
+
+  const distribution = [];
+  for (let stars = MIN_RATING; stars <= MAX_RATING; stars++) {
+    distribution.push({ stars, count: counts.get(stars) ?? 0 });
+  }
+
+  return {
+    ...toCourseRatingSummary(overall.average, overall.count),
+    distribution,
+  };
+}
+
+/**
+ * One row per quiz in the scoped courses, in course then curriculum order,
+ * with attempts in the window. Every attempt counts, including retries.
+ * `averageScore` and `passRate` are null for quizzes with no attempts.
+ */
+export function getQuizStats(
+  instructorId: number,
+  courseId: number | null,
+  window: AnalyticsWindow
+) {
+  return db
+    .select({
+      quizId: quizzes.id,
+      quizTitle: quizzes.title,
+      courseId: courses.id,
+      courseTitle: courses.title,
+      attemptCount: count(quizAttempts.id),
+      averageScore: roundedFraction(sql`avg(${quizAttempts.score})`),
+      passRate: roundedFraction(sql`avg(${quizAttempts.passed})`),
+    })
+    .from(quizzes)
+    .innerJoin(lessons, eq(lessons.id, quizzes.lessonId))
+    .innerJoin(modules, eq(modules.id, lessons.moduleId))
+    .innerJoin(courses, eq(courses.id, modules.courseId))
+    .leftJoin(
+      quizAttempts,
+      and(
+        eq(quizAttempts.quizId, quizzes.id),
+        gte(quizAttempts.attemptedAt, window.start),
+        lte(quizAttempts.attemptedAt, window.end)
+      )
+    )
+    .where(inArray(courses.id, scopedCourseIds(instructorId, courseId)))
+    .groupBy(quizzes.id)
+    .orderBy(
+      asc(courses.title),
+      asc(courses.id),
+      asc(modules.position),
+      asc(lessons.position),
+      asc(quizzes.id)
+    )
+    .all();
 }

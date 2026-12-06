@@ -15,6 +15,15 @@ export type CourseRatingSummary = {
 
 const EMPTY_SUMMARY: CourseRatingSummary = { average: null, count: 0 };
 
+/** Builds a summary from a raw SQL average and count, rounding the average to 1dp. */
+export function toCourseRatingSummary(
+  average: number | null,
+  count: number
+): CourseRatingSummary {
+  if (count === 0 || average === null) return EMPTY_SUMMARY;
+  return { average: Math.round(average * 10) / 10, count };
+}
+
 function assertValidRating(rating: number) {
   if (!Number.isInteger(rating) || rating < MIN_RATING || rating > MAX_RATING) {
     throw new Error(
@@ -55,14 +64,8 @@ export function getCourseRatingSummary(courseId: number): CourseRatingSummary {
     .where(eq(courseRatings.courseId, courseId))
     .get();
 
-  if (!result || result.count === 0 || result.average === null) {
-    return EMPTY_SUMMARY;
-  }
-
-  return {
-    average: Math.round(result.average * 10) / 10,
-    count: result.count,
-  };
+  if (!result) return EMPTY_SUMMARY;
+  return toCourseRatingSummary(result.average, result.count);
 }
 
 /**
@@ -88,10 +91,7 @@ export function getCourseRatingSummaries(
     .all();
 
   for (const row of rows) {
-    summaries.set(row.courseId, {
-      average: row.average === null ? null : Math.round(row.average * 10) / 10,
-      count: row.count,
-    });
+    summaries.set(row.courseId, toCourseRatingSummary(row.average, row.count));
   }
 
   for (const courseId of courseIds) {
