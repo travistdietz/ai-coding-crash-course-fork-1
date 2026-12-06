@@ -18,6 +18,8 @@ import {
   courses,
   CourseStatus,
   enrollments,
+  lessonProgress,
+  LessonProgressStatus,
   lessons,
   modules,
   purchases,
@@ -33,6 +35,8 @@ import { type AnalyticsRange } from "~/lib/analytics";
 // it resolves the scope (eligible courses, ownership, date window) and later
 // calls the independent metric functions below, each of which can also be
 // called on its own with the same scope (instructor, optional course, window).
+// Two are tied to one view: lesson drop-off needs a single course, and the
+// per-course summaries cover all courses, so each takes only what it uses.
 // Windows are inclusive at both ends; money is in USD cents; rates and quiz
 // scores are fractions in [0, 1], rounded to 3 decimals (0.1%).
 // Uses positional parameters (project convention).
@@ -118,6 +122,10 @@ export function getInstructorDashboard(
       completionRate: getCompletionRate(instructorId, courseId),
       ratings: getRatingSummary(instructorId, courseId),
       quizzes: getQuizStats(instructorId, courseId, window),
+      lessonDropOff:
+        courseId === null ? null : getLessonDropOff(instructorId, courseId),
+      courseSummaries:
+        courseId === null ? getCourseSummaries(instructorId, window) : null,
     },
   };
 }
@@ -417,5 +425,98 @@ export function getQuizStats(
       asc(lessons.position),
       asc(quizzes.id)
     )
+    .all();
+}
+
+/**
+ * Every lesson of one course in curriculum order (module position, then lesson
+ * position), with how many of the course's enrolled students completed it, all
+ * time. Completions by students not enrolled in the course are ignored.
+ * `completionRate` is null when nobody is enrolled. A course outside the
+ * instructor's eligible courses has no lessons and no students.
+ */
+export function getLessonDropOff(instructorId: number, courseId: number) {
+  // Scoping to the one course also drops it when it is not eligible.
+  const enrolledUserIds = db
+    .select({ userId: enrollments.userId })
+    .from(enrollments)
+    .where(inArray(enrollments.courseId, scopedCourseIds(instructorId, courseId)));
+  const enrolledStudents = getTotalActiveStudents(instructorId, courseId);
+
+  const completedStudents = countDistinct(lessonProgress.userId);
+
+  const rows = db
+    .select({
+      lessonId: lessons.id,
+      lessonTitle: lessons.title,
+      moduleTitle: modules.title,
+      completedStudents,
+      completionRate: roundedFraction(
+        sql`cast(${completedStudents} as real) / nullif(${enrolledStudents}, 0)`
+      ),
+    })
+    .from(lessons)
+    .innerJoin(modules, eq(modules.id, lessons.moduleId))
+    .leftJoin(
+      lessonProgress,
+      and(
+        eq(lessonProgress.lessonId, lessons.id),
+        eq(lessonProgress.status, LessonProgressStatus.Completed),
+        inArray(lessonProgress.userId, enrolledUserIds)
+      )
+    )
+    .where(inArray(modules.courseId, scopedCourseIds(instructorId, courseId)))
+    .groupBy(lessons.id)
+    .orderBy(asc(modules.position), asc(lessons.position), asc(lessons.id))
+    .all();
+
+  return { enrolledStudents, lessons: rows };
+}
+
+/**
+ * One row per eligible course, by title, to compare courses side by side.
+ * Revenue follows the window (a team bulk purchase is one purchase row, so it
+ * counts once); students, completion rate and average rating are all time.
+ * `completionRate` and `averageRating` (1dp) are null with nothing to average.
+ */
+export function getCourseSummaries(
+  instructorId: number,
+  window: AnalyticsWindow
+) {
+  const students = db
+    .select({ value: countDistinct(enrollments.userId) })
+    .from(enrollments)
+    .where(eq(enrollments.courseId, courses.id));
+  const completionRate = db
+    .select({ value: sql`avg(${enrollments.completedAt} is not null)` })
+    .from(enrollments)
+    .where(eq(enrollments.courseId, courses.id));
+  const revenue = db
+    .select({ value: sql`coalesce(sum(${purchases.amountPaid}), 0)` })
+    .from(purchases)
+    .where(
+      and(
+        eq(purchases.courseId, courses.id),
+        gte(purchases.createdAt, window.start),
+        lte(purchases.createdAt, window.end)
+      )
+    );
+  const averageRating = db
+    .select({ value: sql`avg(${courseRatings.rating})` })
+    .from(courseRatings)
+    .where(eq(courseRatings.courseId, courses.id));
+
+  return db
+    .select({
+      courseId: courses.id,
+      courseTitle: courses.title,
+      students: sql<number>`(${students})`,
+      revenue: sql<number>`(${revenue})`,
+      completionRate: roundedFraction(sql`(${completionRate})`),
+      averageRating: sql<number | null>`round((${averageRating}), 1)`,
+    })
+    .from(courses)
+    .where(inArray(courses.id, scopedCourseIds(instructorId, null)))
+    .orderBy(asc(courses.title), asc(courses.id))
     .all();
 }

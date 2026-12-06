@@ -23,6 +23,8 @@ import {
   getCompletionRate,
   getRatingSummary,
   getQuizStats,
+  getLessonDropOff,
+  getCourseSummaries,
   type AnalyticsWindow,
 } from "./analyticsService";
 import { parseAnalyticsRange, type AnalyticsRange } from "~/lib/analytics";
@@ -162,6 +164,39 @@ function attempt(
   testDb
     .insert(schema.quizAttempts)
     .values({ userId, quizId, score, passed: score >= 0.7, attemptedAt })
+    .run();
+}
+
+function createModule(courseId: number, title: string, position: number) {
+  return testDb
+    .insert(schema.modules)
+    .values({ courseId, title, position })
+    .returning()
+    .get();
+}
+
+function createLesson(moduleId: number, title: string, position: number) {
+  return testDb
+    .insert(schema.lessons)
+    .values({ moduleId, title, position })
+    .returning()
+    .get();
+}
+
+function recordLessonProgress(
+  lessonId: number,
+  userId: number,
+  status: schema.LessonProgressStatus = schema.LessonProgressStatus.Completed
+) {
+  testDb
+    .insert(schema.lessonProgress)
+    .values({
+      lessonId,
+      userId,
+      status,
+      completedAt:
+        status === schema.LessonProgressStatus.Completed ? IN_WEEK : null,
+    })
     .run();
 }
 
@@ -771,6 +806,187 @@ describe("analyticsService", () => {
       expect(week.ratings).toEqual(month.ratings);
       expect(month.quizzes[0].attemptCount).toBe(1);
       expect(week.quizzes[0].attemptCount).toBe(0);
+    });
+
+    describe("getLessonDropOff", () => {
+      it("lists every lesson in module then lesson order, with completions against enrolled students", () => {
+        // Modules and lessons are inserted out of order to prove the sort.
+        const second = createModule(base.course.id, "Second module", 2);
+        const first = createModule(base.course.id, "First module", 1);
+        const wrapUp = createLesson(second.id, "Wrap-up", 1);
+        const deeper = createLesson(first.id, "Deeper", 2);
+        const intro = createLesson(first.id, "Intro", 1);
+
+        const [a, b, c] = ["a", "b", "c"].map((n) => createStudent(`${n}@example.com`).id);
+        enroll(base.course.id, BEFORE_WEEK, a);
+        enroll(base.course.id, BEFORE_WEEK, b);
+        enroll(base.course.id, BEFORE_WEEK, c);
+        recordLessonProgress(intro.id, a);
+        recordLessonProgress(intro.id, b);
+        recordLessonProgress(intro.id, c);
+        recordLessonProgress(deeper.id, a);
+        recordLessonProgress(deeper.id, b, schema.LessonProgressStatus.InProgress);
+
+        expect(getLessonDropOff(base.instructor.id, base.course.id)).toEqual({
+          enrolledStudents: 3,
+          lessons: [
+            {
+              lessonId: intro.id,
+              lessonTitle: "Intro",
+              moduleTitle: "First module",
+              completedStudents: 3,
+              completionRate: 1,
+            },
+            {
+              lessonId: deeper.id,
+              lessonTitle: "Deeper",
+              moduleTitle: "First module",
+              completedStudents: 1,
+              completionRate: 0.333,
+            },
+            {
+              lessonId: wrapUp.id,
+              lessonTitle: "Wrap-up",
+              moduleTitle: "Second module",
+              completedStudents: 0,
+              completionRate: 0,
+            },
+          ],
+        });
+      });
+
+      it("only counts completions by students enrolled in the course", () => {
+        const mod = createModule(base.course.id, "Module", 1);
+        const lesson = createLesson(mod.id, "Lesson", 1);
+        enroll(base.course.id, BEFORE_WEEK);
+        recordLessonProgress(lesson.id, base.user.id);
+        recordLessonProgress(lesson.id, createStudent("unenrolled@example.com").id);
+
+        expect(getLessonDropOff(base.instructor.id, base.course.id)).toMatchObject({
+          enrolledStudents: 1,
+          lessons: [{ completedStudents: 1, completionRate: 1 }],
+        });
+      });
+
+      it("reports null rates rather than dividing by zero when nobody is enrolled", () => {
+        const mod = createModule(base.course.id, "Module", 1);
+        const lesson = createLesson(mod.id, "Lesson", 1);
+        recordLessonProgress(lesson.id, base.user.id); // progress without an enrollment
+
+        expect(getLessonDropOff(base.instructor.id, base.course.id)).toEqual({
+          enrolledStudents: 0,
+          lessons: [
+            {
+              lessonId: lesson.id,
+              lessonTitle: "Lesson",
+              moduleTitle: "Module",
+              completedStudents: 0,
+              completionRate: null,
+            },
+          ],
+        });
+      });
+
+      it("returns no lessons for a course outside the instructor's eligible courses", () => {
+        const draft = createCourse("draft", { status: schema.CourseStatus.Draft });
+        createLesson(createModule(draft.id, "Module", 1).id, "Lesson", 1);
+        enroll(draft.id, BEFORE_WEEK);
+
+        expect(getLessonDropOff(base.instructor.id, draft.id)).toEqual({
+          enrolledStudents: 0,
+          lessons: [],
+        });
+      });
+    });
+
+    describe("getCourseSummaries", () => {
+      it("returns one row per eligible course by title, including archived and excluding drafts and other instructors' courses", () => {
+        const archived = createCourse("archived", {
+          status: schema.CourseStatus.Archived,
+        });
+        createCourse("draft", { status: schema.CourseStatus.Draft });
+        createCourse("theirs", {
+          instructorId: createInstructor("other@example.com").id,
+        });
+
+        expect(getCourseSummaries(base.instructor.id, WEEK)).toEqual([
+          {
+            courseId: archived.id,
+            courseTitle: "Course archived",
+            students: 0,
+            revenue: 0,
+            completionRate: null,
+            averageRating: null,
+          },
+          {
+            courseId: base.course.id,
+            courseTitle: "Test Course",
+            students: 0,
+            revenue: 0,
+            completionRate: null,
+            averageRating: null,
+          },
+        ]);
+      });
+
+      it("takes revenue from the window, counting a team bulk purchase once, and the rest all-time", () => {
+        const other = createCourse("other");
+        const [a, b] = ["a", "b"].map((n) => createStudent(`${n}@example.com`).id);
+
+        purchase(base.course.id, 4900, IN_WEEK);
+        purchase(base.course.id, 9900, BEFORE_WEEK); // outside the window
+        teamPurchase(base.course.id, 20000, IN_WEEK, [IN_WEEK, IN_WEEK]);
+        completedEnrollment(base.course.id, a); // enrolled before the window
+        enroll(base.course.id, BEFORE_WEEK, b);
+        rateCourse(base.course.id, 5, a);
+        rateCourse(base.course.id, 4, b);
+        purchase(other.id, 1000, BEFORE_WEEK);
+
+        const rows = getCourseSummaries(base.instructor.id, WEEK);
+
+        expect(rows).toEqual([
+          {
+            courseId: other.id,
+            courseTitle: "Course other",
+            students: 0,
+            revenue: 0,
+            completionRate: null,
+            averageRating: null,
+          },
+          {
+            courseId: base.course.id,
+            courseTitle: "Test Course",
+            students: 4, // a, b and two team members
+            revenue: 24900,
+            completionRate: 0.25,
+            averageRating: 4.5,
+          },
+        ]);
+      });
+    });
+
+    it("composes lesson drop-off for a single course and course summaries for all courses", () => {
+      const lesson = createLesson(createModule(base.course.id, "Module", 1).id, "Lesson", 1);
+      enroll(base.course.id, BEFORE_WEEK);
+      recordLessonProgress(lesson.id, base.user.id);
+      purchase(base.course.id, 4900, "2026-06-01T00:00:00.000Z");
+
+      const all = dashboard({ range: "30d" }).teachingQuality;
+      const allWeek = dashboard({ range: "7d" }).teachingQuality;
+      const single = dashboard({ courseId: base.course.id }).teachingQuality;
+
+      expect(all.lessonDropOff).toBeNull();
+      expect(all.courseSummaries).toEqual([
+        expect.objectContaining({ courseId: base.course.id, students: 1, revenue: 4900 }),
+      ]);
+      expect(allWeek.courseSummaries).toEqual([
+        expect.objectContaining({ courseId: base.course.id, students: 1, revenue: 0 }),
+      ]);
+      expect(single.courseSummaries).toBeNull();
+      expect(single.lessonDropOff).toEqual({
+        enrolledStudents: 1,
+        lessons: [expect.objectContaining({ lessonId: lesson.id, completedStudents: 1 })],
+      });
     });
   });
 

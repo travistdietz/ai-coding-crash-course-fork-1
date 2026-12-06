@@ -2,20 +2,23 @@ import { Star } from "lucide-react";
 import type { getInstructorDashboard } from "~/services/analyticsService";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "~/components/ui/card";
 import { StatTile } from "~/components/stat-tile";
-import { formatPercent } from "~/lib/utils";
+import { formatPercent, formatUsd } from "~/lib/utils";
 import { MAX_RATING } from "~/lib/ratings";
 
 // Only types come from analyticsService: a runtime import would pull the
 // database driver into the browser bundle.
 
 type TeachingQuality = ReturnType<typeof getInstructorDashboard>["teachingQuality"];
+type LessonDropOff = NonNullable<TeachingQuality["lessonDropOff"]>;
+type CourseSummaries = NonNullable<TeachingQuality["courseSummaries"]>;
 
 export function TeachingQualitySection({
   teachingQuality,
 }: {
   teachingQuality: TeachingQuality;
 }) {
-  const { completionRate, ratings, quizzes } = teachingQuality;
+  const { completionRate, ratings, quizzes, lessonDropOff, courseSummaries } =
+    teachingQuality;
 
   return (
     <section>
@@ -34,7 +37,7 @@ export function TeachingQualitySection({
 
         <StatTile
           label="Average rating"
-          value={ratings.average === null ? "—" : `${ratings.average.toFixed(1)} / ${MAX_RATING}`}
+          value={ratingOrDash(ratings.average)}
           note={
             ratings.average === null
               ? "All time · No ratings yet"
@@ -64,6 +67,9 @@ export function TeachingQualitySection({
           )}
         </StatTile>
       </div>
+
+      {lessonDropOff && <LessonDropOffCard dropOff={lessonDropOff} />}
+      {courseSummaries && <CourseSummaryCard summaries={courseSummaries} />}
 
       <Card className="mt-4">
         <CardHeader>
@@ -110,6 +116,111 @@ export function TeachingQualitySection({
       </Card>
     </section>
   );
+}
+
+function LessonDropOffCard({ dropOff }: { dropOff: LessonDropOff }) {
+  const { enrolledStudents, lessons } = dropOff;
+
+  return (
+    <Card className="mt-4">
+      <CardHeader>
+        <CardTitle>Lesson drop-off</CardTitle>
+        <CardDescription>
+          All time · Share of the course&apos;s {enrolledStudents.toLocaleString("en-US")}{" "}
+          enrolled {enrolledStudents === 1 ? "student" : "students"} who completed each
+          lesson, in course order. A sharp fall shows where students stop.
+        </CardDescription>
+      </CardHeader>
+      <CardContent>
+        {lessons.length === 0 ? (
+          <p className="py-8 text-center text-sm text-muted-foreground">
+            This course has no lessons yet.
+          </p>
+        ) : (
+          <table className="w-full text-sm">
+            <thead className="text-left text-muted-foreground">
+              <tr className="border-b">
+                <th className="py-2 font-medium">Lesson</th>
+                <th className="py-2 font-medium">Module</th>
+                <th className="py-2 text-right font-medium">Completed</th>
+                <th className="w-1/4 py-2 pl-4 font-medium">% of students</th>
+              </tr>
+            </thead>
+            <tbody>
+              {lessons.map((lesson) => (
+                <tr key={lesson.lessonId} className="border-b last:border-0">
+                  <td className="py-2">{lesson.lessonTitle}</td>
+                  <td className="py-2 text-muted-foreground">{lesson.moduleTitle}</td>
+                  <td className="py-2 text-right tabular-nums">{lesson.completedStudents}</td>
+                  <td className="py-2 pl-4">
+                    <span className="flex items-center gap-2">
+                      <span className="h-1.5 flex-1 rounded-full bg-muted">
+                        <span
+                          className="block h-1.5 rounded-full bg-primary"
+                          style={{ width: `${(lesson.completionRate ?? 0) * 100}%` }}
+                        />
+                      </span>
+                      <span className="w-12 shrink-0 text-right tabular-nums">
+                        {percentOrDash(lesson.completionRate)}
+                      </span>
+                    </span>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        )}
+      </CardContent>
+    </Card>
+  );
+}
+
+function CourseSummaryCard({ summaries }: { summaries: CourseSummaries }) {
+  return (
+    <Card className="mt-4">
+      <CardHeader>
+        <CardTitle>Courses</CardTitle>
+        <CardDescription>
+          Revenue is for this range; students, completion and rating are all time.
+        </CardDescription>
+      </CardHeader>
+      <CardContent>
+        <table className="w-full text-sm">
+          <thead className="text-left text-muted-foreground">
+            <tr className="border-b">
+              <th className="py-2 font-medium">Course</th>
+              <th className="py-2 text-right font-medium">Students (all time)</th>
+              <th className="py-2 text-right font-medium">Revenue (this range)</th>
+              <th className="py-2 text-right font-medium">Completion (all time)</th>
+              <th className="py-2 text-right font-medium">Rating (all time)</th>
+            </tr>
+          </thead>
+          <tbody>
+            {summaries.map((course) => (
+              <tr key={course.courseId} className="border-b last:border-0">
+                <td className="py-2">{course.courseTitle}</td>
+                <td className="py-2 text-right tabular-nums">
+                  {course.students.toLocaleString("en-US")}
+                </td>
+                <td className="py-2 text-right tabular-nums">{formatUsd(course.revenue)}</td>
+                <td className="py-2 text-right tabular-nums">
+                  {percentOrDash(course.completionRate)}
+                </td>
+                <td className="py-2 text-right tabular-nums">
+                  {ratingOrDash(course.averageRating)}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </CardContent>
+    </Card>
+  );
+}
+
+/** "4.5 / 5", or "—" when there are no ratings. */
+function ratingOrDash(average: number | null): string {
+  return average === null ? "—" : `${average.toFixed(1)} / ${MAX_RATING}`;
 }
 
 /** "—" stands in for a rate that has nothing to divide by. */
