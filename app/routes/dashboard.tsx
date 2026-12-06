@@ -1,12 +1,28 @@
-import { Link } from "react-router";
+import { Link, useSearchParams } from "react-router";
 import type { Route } from "./+types/dashboard";
 import { getUserEnrolledCourses } from "~/services/enrollmentService";
 import { calculateProgress, getCompletedLessonCount, getTotalLessonCount, getNextIncompleteLesson } from "~/services/progressService";
 import { getCurrentUserId } from "~/lib/session";
+import { getUserById } from "~/services/userService";
+import {
+  AnalyticsCourseNotFoundError,
+  ANALYTICS_RANGES,
+  getInstructorDashboard,
+  parseAnalyticsRange,
+  type AnalyticsRange,
+} from "~/services/analyticsService";
+import { UserRole } from "~/db/schema";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "~/components/ui/select";
 import { Card, CardContent, CardFooter, CardHeader } from "~/components/ui/card";
 import { Button } from "~/components/ui/button";
 import { Skeleton } from "~/components/ui/skeleton";
-import { AlertTriangle, BookOpen, CheckCircle2, GraduationCap, PlayCircle } from "lucide-react";
+import { AlertTriangle, BarChart3, BookOpen, CheckCircle2, GraduationCap, PlayCircle } from "lucide-react";
 import { CourseImage } from "~/components/course-image";
 import { data, isRouteErrorResponse } from "react-router";
 
@@ -26,7 +42,43 @@ export async function loader({ request }: Route.LoaderArgs) {
     });
   }
 
-  return loadStudentDashboard(currentUserId);
+  const user = getUserById(currentUserId);
+  if (user?.role === UserRole.Instructor) {
+    return {
+      view: "instructor" as const,
+      ...loadInstructorDashboard(currentUserId, new URL(request.url).searchParams),
+    };
+  }
+
+  return { view: "student" as const, ...loadStudentDashboard(currentUserId) };
+}
+
+const COURSE_NOT_FOUND_MESSAGE =
+  "You can only view analytics for your own courses.";
+
+function loadInstructorDashboard(
+  instructorId: number,
+  searchParams: URLSearchParams
+) {
+  // An absent or empty `course` means "All my courses".
+  const courseParam = searchParams.get("course") || null;
+  const courseId = courseParam === null ? null : Number(courseParam);
+  if (courseId !== null && !Number.isInteger(courseId)) {
+    throw data(COURSE_NOT_FOUND_MESSAGE, { status: 404 });
+  }
+
+  try {
+    return getInstructorDashboard(
+      instructorId,
+      courseId,
+      parseAnalyticsRange(searchParams.get("range"))
+    );
+  } catch (error) {
+    if (error instanceof AnalyticsCourseNotFoundError) {
+      throw data(COURSE_NOT_FOUND_MESSAGE, { status: 404 });
+    }
+    throw error;
+  }
 }
 
 function loadStudentDashboard(currentUserId: number) {
@@ -106,7 +158,127 @@ export function HydrateFallback() {
 }
 
 export default function Dashboard({ loaderData }: Route.ComponentProps) {
+  if (loaderData.view === "instructor") {
+    return <InstructorDashboard {...loaderData} />;
+  }
   return <StudentDashboard {...loaderData} />;
+}
+
+const RANGE_LABELS: Record<AnalyticsRange, string> = {
+  "7d": "Last 7 days",
+  "30d": "Last 30 days",
+  "90d": "Last 90 days",
+  all: "All time",
+};
+
+const ALL_COURSES = "all";
+
+function InstructorDashboard({
+  isEmpty,
+  courses,
+  selectedCourseId,
+  range,
+}: ReturnType<typeof getInstructorDashboard>) {
+  const [, setSearchParams] = useSearchParams();
+
+  function updateParam(key: "course" | "range", value: string | null) {
+    setSearchParams((prev) => {
+      const next = new URLSearchParams(prev);
+      if (value === null) next.delete(key);
+      else next.set(key, value);
+      return next;
+    });
+  }
+
+  return (
+    <div className="mx-auto max-w-7xl p-6 lg:p-8">
+      <nav className="mb-6 text-sm text-muted-foreground">
+        <Link to="/" className="hover:text-foreground">
+          Home
+        </Link>
+        <span className="mx-2">/</span>
+        <span className="text-foreground">Dashboard</span>
+      </nav>
+
+      <div className="mb-8 flex flex-wrap items-end justify-between gap-4">
+        <div>
+          <h1 className="text-3xl font-bold">Instructor Dashboard</h1>
+          <p className="mt-1 text-muted-foreground">
+            How your courses are doing
+          </p>
+        </div>
+
+        {!isEmpty && (
+          <div className="flex flex-wrap gap-3">
+            <Select
+              value={selectedCourseId?.toString() ?? ALL_COURSES}
+              onValueChange={(value) =>
+                updateParam("course", value === ALL_COURSES ? null : value)
+              }
+            >
+              <SelectTrigger className="w-56" aria-label="Course">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value={ALL_COURSES}>All my courses</SelectItem>
+                {courses.map((course) => (
+                  <SelectItem key={course.id} value={course.id.toString()}>
+                    {course.title}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+
+            <Select
+              value={range}
+              onValueChange={(value) => updateParam("range", value)}
+            >
+              <SelectTrigger className="w-40" aria-label="Date range">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                {ANALYTICS_RANGES.map((value) => (
+                  <SelectItem key={value} value={value}>
+                    {RANGE_LABELS[value]}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </div>
+        )}
+      </div>
+
+      {isEmpty ? (
+        <div className="flex flex-col items-center justify-center py-16 text-center">
+          <BarChart3 className="mb-4 size-12 text-muted-foreground/50" />
+          <h2 className="text-lg font-medium">No courses to analyze yet</h2>
+          <p className="mt-1 max-w-md text-sm text-muted-foreground">
+            Analytics cover your published and archived courses. Publish a
+            course to start seeing how it performs.
+          </p>
+          <Link to="/instructor/new" className="mt-4">
+            <Button>Create a course</Button>
+          </Link>
+        </div>
+      ) : (
+        <div className="space-y-8">
+          <AnalyticsPlaceholder title="Business health" />
+          <AnalyticsPlaceholder title="Teaching quality" />
+        </div>
+      )}
+    </div>
+  );
+}
+
+function AnalyticsPlaceholder({ title }: { title: string }) {
+  return (
+    <section>
+      <h2 className="mb-4 text-xl font-semibold">{title}</h2>
+      <div className="rounded-lg border border-dashed p-8 text-center text-sm text-muted-foreground">
+        Placeholder: {title.toLowerCase()} metrics are coming soon.
+      </div>
+    </section>
+  );
 }
 
 function StudentDashboard({
@@ -278,6 +450,9 @@ export function ErrorBoundary({ error }: Route.ErrorBoundaryProps) {
   let message = "An unexpected error occurred while loading your dashboard.";
 
   if (isRouteErrorResponse(error)) {
+    if (error.status === 404 && error.data === COURSE_NOT_FOUND_MESSAGE) {
+      return <CourseNotFound />;
+    }
     if (error.status === 401) {
       title = "Sign in required";
       message = typeof error.data === "string" ? error.data : "Please select a user from the DevUI panel.";
@@ -301,6 +476,28 @@ export function ErrorBoundary({ error }: Route.ErrorBoundaryProps) {
             <Button>Go Home</Button>
           </Link>
         </div>
+      </div>
+    </div>
+  );
+}
+
+function CourseNotFound() {
+  // Keep the selected range when going back to "All my courses".
+  const [searchParams] = useSearchParams();
+  const range = searchParams.get("range");
+  const allCoursesHref = range
+    ? `/dashboard?range=${encodeURIComponent(range)}`
+    : "/dashboard";
+
+  return (
+    <div className="flex min-h-[50vh] items-center justify-center p-6">
+      <div className="text-center">
+        <AlertTriangle className="mx-auto mb-4 size-12 text-muted-foreground" />
+        <h1 className="mb-2 text-2xl font-bold">Course not available</h1>
+        <p className="mb-6 text-muted-foreground">{COURSE_NOT_FOUND_MESSAGE}</p>
+        <Link to={allCoursesHref}>
+          <Button>All my courses</Button>
+        </Link>
       </div>
     </div>
   );
