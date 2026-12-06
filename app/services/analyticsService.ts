@@ -1,12 +1,27 @@
-import { and, asc, eq, inArray } from "drizzle-orm";
+import {
+  and,
+  asc,
+  count,
+  countDistinct,
+  desc,
+  eq,
+  gte,
+  inArray,
+  lte,
+  sql,
+  type SQL,
+} from "drizzle-orm";
+import type { SQLiteColumn } from "drizzle-orm/sqlite-core";
 import { db } from "~/db";
-import { courses, CourseStatus } from "~/db/schema";
+import { courses, CourseStatus, enrollments, purchases } from "~/db/schema";
 import { type AnalyticsRange } from "~/lib/analytics";
 
 // ─── Analytics Service ───
 // Instructor analytics. `getInstructorDashboard` is the composing entry point:
 // it resolves the scope (eligible courses, ownership, date window) and later
-// calls independent metric functions.
+// calls the independent metric functions below, each of which can also be
+// called on its own with the same scope (instructor, optional course, window).
+// Windows are inclusive at both ends; money is in USD cents.
 // Uses positional parameters (project convention).
 
 export type AnalyticsBucket = "day" | "week";
@@ -71,12 +86,21 @@ export function getInstructorDashboard(
     throw new AnalyticsCourseNotFoundError();
   }
 
+  const window = resolveWindow(range, now, eligibleCourses);
+
   return {
     isEmpty: eligibleCourses.length === 0,
     courses: eligibleCourses.map(({ id, title }) => ({ id, title })),
     selectedCourseId: courseId,
     range,
-    window: resolveWindow(range, now, eligibleCourses),
+    window,
+    businessHealth: {
+      revenue: getRevenueSummary(instructorId, courseId, window),
+      newEnrollments: getNewEnrollmentCount(instructorId, courseId, window),
+      totalActiveStudents: getTotalActiveStudents(instructorId, courseId),
+      revenueByCountry: getRevenueByCountry(instructorId, courseId, window),
+      enrollmentTrend: getEnrollmentTrend(instructorId, courseId, window),
+    },
   };
 }
 
@@ -100,4 +124,162 @@ function resolveWindow(
 
   const start = new Date(now.getTime() - days * DAY_MS).toISOString();
   return { start, end, bucket };
+}
+
+// ─── Business health metrics ───
+
+/** Ids of the instructor's eligible courses, narrowed to `courseId` when given. */
+function scopedCourseIds(instructorId: number, courseId: number | null) {
+  return db
+    .select({ id: courses.id })
+    .from(courses)
+    .where(
+      and(
+        eq(courses.instructorId, instructorId),
+        inArray(courses.status, ELIGIBLE_STATUSES),
+        courseId === null ? undefined : eq(courses.id, courseId)
+      )
+    );
+}
+
+/** Rows whose course is in scope and whose timestamp falls inside the window. */
+function inScope(
+  courseIdColumn: SQLiteColumn,
+  timestampColumn: SQLiteColumn,
+  instructorId: number,
+  courseId: number | null,
+  window: AnalyticsWindow
+): SQL | undefined {
+  return and(
+    inArray(courseIdColumn, scopedCourseIds(instructorId, courseId)),
+    gte(timestampColumn, window.start),
+    lte(timestampColumn, window.end)
+  );
+}
+
+/** Average of an integer cents column, rounded to the nearest cent. */
+const averageCents = sql<number | null>`cast(round(avg(${purchases.amountPaid})) as integer)`;
+
+/**
+ * Revenue from purchases in the window. A team bulk purchase is a single
+ * purchase row, so it counts once at its full amount; coupon redemptions are
+ * not purchases. `averagePrice` is null when there are no sales.
+ */
+export function getRevenueSummary(
+  instructorId: number,
+  courseId: number | null,
+  window: AnalyticsWindow
+) {
+  return db
+    .select({
+      total: sql<number>`coalesce(sum(${purchases.amountPaid}), 0)`,
+      saleCount: count(),
+      averagePrice: averageCents,
+    })
+    .from(purchases)
+    .where(inScope(purchases.courseId, purchases.createdAt, instructorId, courseId, window))
+    .get()!;
+}
+
+/** Enrollments in the window, including coupon redemptions. */
+export function getNewEnrollmentCount(
+  instructorId: number,
+  courseId: number | null,
+  window: AnalyticsWindow
+): number {
+  return db
+    .select({ value: count() })
+    .from(enrollments)
+    .where(inScope(enrollments.courseId, enrollments.enrolledAt, instructorId, courseId, window))
+    .get()!.value;
+}
+
+/** Distinct students enrolled in the scoped courses, all time. */
+export function getTotalActiveStudents(
+  instructorId: number,
+  courseId: number | null
+): number {
+  return db
+    .select({ value: countDistinct(enrollments.userId) })
+    .from(enrollments)
+    .where(inArray(enrollments.courseId, scopedCourseIds(instructorId, courseId)))
+    .get()!.value;
+}
+
+/** Purchases in the window grouped by country (null → "Unknown"), highest revenue first. */
+export function getRevenueByCountry(
+  instructorId: number,
+  courseId: number | null,
+  window: AnalyticsWindow
+) {
+  const country = sql<string>`coalesce(${purchases.country}, 'Unknown')`;
+  const revenue = sql<number>`sum(${purchases.amountPaid})`;
+
+  return db
+    .select({
+      country,
+      purchaseCount: count(),
+      revenue,
+      // Never null here: every group has at least one purchase.
+      averagePrice: sql<number>`${averageCents}`,
+    })
+    .from(purchases)
+    .where(inScope(purchases.courseId, purchases.createdAt, instructorId, courseId, window))
+    .groupBy(country)
+    .orderBy(desc(revenue), asc(country))
+    .all();
+}
+
+/**
+ * New enrollments per UTC day or ISO week (keyed by its Monday, YYYY-MM-DD),
+ * with one entry for every bucket the window touches and zeros for gaps.
+ */
+export function getEnrollmentTrend(
+  instructorId: number,
+  courseId: number | null,
+  window: AnalyticsWindow
+) {
+  // SQLite's 'weekday 0' moves forward to Sunday (or stays on one); six days
+  // back from there is the Monday that starts the ISO week.
+  const bucketStart =
+    window.bucket === "day"
+      ? sql<string>`date(${enrollments.enrolledAt})`
+      : sql<string>`date(${enrollments.enrolledAt}, 'weekday 0', '-6 days')`;
+
+  const rows = db
+    .select({ bucketStart, count: count() })
+    .from(enrollments)
+    .where(inScope(enrollments.courseId, enrollments.enrolledAt, instructorId, courseId, window))
+    .groupBy(bucketStart)
+    .all();
+  const counts = new Map(rows.map((r) => [r.bucketStart, r.count]));
+
+  return bucketStartsIn(window).map((start) => ({
+    bucketStart: start,
+    count: counts.get(start) ?? 0,
+  }));
+}
+
+/** Every bucket start (YYYY-MM-DD, UTC) from the window's start through its end. */
+function bucketStartsIn(window: AnalyticsWindow): string[] {
+  const stepDays = window.bucket === "day" ? 1 : 7;
+  const first = startOfBucket(new Date(window.start), window.bucket);
+  const last = startOfBucket(new Date(window.end), window.bucket).getTime();
+
+  const starts: string[] = [];
+  for (let t = first.getTime(); t <= last; t += stepDays * DAY_MS) {
+    starts.push(new Date(t).toISOString().slice(0, 10));
+  }
+  return starts;
+}
+
+function startOfBucket(date: Date, bucket: AnalyticsBucket): Date {
+  const day = new Date(
+    Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate())
+  );
+  if (bucket === "week") {
+    const daysSinceMonday = (day.getUTCDay() + 6) % 7;
+    day.setUTCDate(day.getUTCDate() - daysSinceMonday);
+  }
+  return day;
 }

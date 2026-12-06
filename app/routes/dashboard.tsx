@@ -26,6 +26,7 @@ import { Button } from "~/components/ui/button";
 import { Skeleton } from "~/components/ui/skeleton";
 import { AlertTriangle, BarChart3, BookOpen, CheckCircle2, GraduationCap, PlayCircle } from "lucide-react";
 import { CourseImage } from "~/components/course-image";
+import { BusinessHealthSection } from "~/components/business-health-section";
 import { data, isRouteErrorResponse } from "react-router";
 
 export function meta() {
@@ -180,6 +181,8 @@ function InstructorDashboard({
   courses,
   selectedCourseId,
   range,
+  window: analyticsWindow,
+  businessHealth,
 }: ReturnType<typeof getInstructorDashboard>) {
   const [, setSearchParams] = useSearchParams();
 
@@ -264,7 +267,10 @@ function InstructorDashboard({
         </div>
       ) : (
         <div className="space-y-8">
-          <AnalyticsPlaceholder title="Business health" />
+          <BusinessHealthSection
+            businessHealth={businessHealth}
+            bucket={analyticsWindow.bucket}
+          />
           <AnalyticsPlaceholder title="Teaching quality" />
         </div>
       )}

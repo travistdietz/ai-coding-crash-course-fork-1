@@ -15,6 +15,12 @@ vi.mock("~/db", () => ({
 import {
   getInstructorDashboard,
   AnalyticsCourseNotFoundError,
+  getRevenueSummary,
+  getNewEnrollmentCount,
+  getTotalActiveStudents,
+  getRevenueByCountry,
+  getEnrollmentTrend,
+  type AnalyticsWindow,
 } from "./analyticsService";
 import { parseAnalyticsRange, type AnalyticsRange } from "~/lib/analytics";
 
@@ -51,6 +57,76 @@ function createInstructor(email: string) {
     .returning()
     .get();
 }
+
+function createStudent(email: string) {
+  return testDb
+    .insert(schema.users)
+    .values({ name: email, email, role: schema.UserRole.Student })
+    .returning()
+    .get();
+}
+
+function purchase(
+  courseId: number,
+  amountPaid: number,
+  createdAt: string,
+  country: string | null = "US",
+  userId: number = base.user.id
+) {
+  return testDb
+    .insert(schema.purchases)
+    .values({ userId, courseId, amountPaid, country, createdAt })
+    .returning()
+    .get();
+}
+
+function enroll(
+  courseId: number,
+  enrolledAt: string,
+  userId: number = base.user.id
+) {
+  return testDb
+    .insert(schema.enrollments)
+    .values({ userId, courseId, enrolledAt })
+    .returning()
+    .get();
+}
+
+/** A team bulk purchase: one purchase row, plus coupons that members redeem into enrollments. */
+function teamPurchase(
+  courseId: number,
+  amountPaid: number,
+  createdAt: string,
+  redeemedAt: string[]
+) {
+  const bought = purchase(courseId, amountPaid, createdAt);
+  const team = testDb.insert(schema.teams).values({}).returning().get();
+  redeemedAt.forEach((at, i) => {
+    const member = createStudent(`member${i}@example.com`);
+    testDb
+      .insert(schema.coupons)
+      .values({
+        teamId: team.id,
+        courseId,
+        code: `CODE-${bought.id}-${i}`,
+        purchaseId: bought.id,
+        redeemedByUserId: member.id,
+        redeemedAt: at,
+      })
+      .run();
+    enroll(courseId, at, member.id);
+  });
+  return bought;
+}
+
+/** 2026-06-08T12:00Z → 2026-06-15T12:00Z, i.e. the 7d window at NOW. */
+const WEEK: AnalyticsWindow = {
+  start: "2026-06-08T12:00:00.000Z",
+  end: "2026-06-15T12:00:00.000Z",
+  bucket: "day",
+};
+const IN_WEEK = "2026-06-10T09:00:00.000Z";
+const BEFORE_WEEK = "2026-06-01T09:00:00.000Z";
 
 function dashboard(
   opts: {
@@ -200,6 +276,261 @@ describe("analyticsService", () => {
           bucket: "week",
         });
       });
+    });
+  });
+
+  describe("business health metrics", () => {
+    describe("getRevenueSummary", () => {
+      it("sums amounts paid in the window, with the sale count and rounded average", () => {
+        purchase(base.course.id, 1000, IN_WEEK);
+        purchase(base.course.id, 2001, IN_WEEK);
+        purchase(base.course.id, 9999, BEFORE_WEEK);
+
+        expect(getRevenueSummary(base.instructor.id, null, WEEK)).toEqual({
+          total: 3001,
+          saleCount: 2,
+          averagePrice: 1501,
+        });
+      });
+
+      it("returns zero revenue and a null average when there are no sales", () => {
+        expect(getRevenueSummary(base.instructor.id, null, WEEK)).toEqual({
+          total: 0,
+          saleCount: 0,
+          averagePrice: null,
+        });
+      });
+
+      it("counts a team bulk purchase once at its full amount, and coupon redemptions not at all", () => {
+        teamPurchase(base.course.id, 50000, IN_WEEK, [IN_WEEK, IN_WEEK, IN_WEEK]);
+
+        expect(getRevenueSummary(base.instructor.id, null, WEEK)).toEqual({
+          total: 50000,
+          saleCount: 1,
+          averagePrice: 50000,
+        });
+      });
+
+      it("includes rows exactly at the window's start and end, and excludes those just outside", () => {
+        purchase(base.course.id, 1, "2026-06-08T11:59:59.999Z");
+        purchase(base.course.id, 10, WEEK.start);
+        purchase(base.course.id, 100, WEEK.end);
+        purchase(base.course.id, 1000, "2026-06-15T12:00:00.001Z");
+
+        expect(getRevenueSummary(base.instructor.id, null, WEEK).total).toBe(110);
+      });
+
+      it("excludes draft courses and other instructors' courses", () => {
+        const draft = createCourse("draft", { status: schema.CourseStatus.Draft });
+        const other = createInstructor("other@example.com");
+        const theirs = createCourse("theirs", { instructorId: other.id });
+        purchase(draft.id, 700, IN_WEEK);
+        purchase(theirs.id, 800, IN_WEEK);
+        purchase(base.course.id, 900, IN_WEEK);
+
+        expect(getRevenueSummary(base.instructor.id, null, WEEK).total).toBe(900);
+      });
+
+      it("scopes to a single course when one is given", () => {
+        const archived = createCourse("archived", {
+          status: schema.CourseStatus.Archived,
+        });
+        purchase(base.course.id, 900, IN_WEEK);
+        purchase(archived.id, 400, IN_WEEK);
+
+        expect(getRevenueSummary(base.instructor.id, archived.id, WEEK).total).toBe(400);
+        expect(getRevenueSummary(base.instructor.id, null, WEEK).total).toBe(1300);
+      });
+    });
+
+    describe("getNewEnrollmentCount", () => {
+      it("counts enrollments in the window, including coupon redemptions", () => {
+        enroll(base.course.id, IN_WEEK);
+        enroll(base.course.id, BEFORE_WEEK, createStudent("old@example.com").id);
+        teamPurchase(base.course.id, 50000, IN_WEEK, [IN_WEEK, IN_WEEK]);
+
+        expect(getNewEnrollmentCount(base.instructor.id, null, WEEK)).toBe(3);
+      });
+
+      it("includes enrollments exactly at the window's boundaries only", () => {
+        enroll(base.course.id, "2026-06-08T11:59:59.999Z", createStudent("a@example.com").id);
+        enroll(base.course.id, WEEK.start, createStudent("b@example.com").id);
+        enroll(base.course.id, WEEK.end, createStudent("c@example.com").id);
+        enroll(base.course.id, "2026-06-15T12:00:00.001Z", createStudent("d@example.com").id);
+
+        expect(getNewEnrollmentCount(base.instructor.id, null, WEEK)).toBe(2);
+      });
+
+      it("excludes draft courses and other instructors' courses", () => {
+        const draft = createCourse("draft", { status: schema.CourseStatus.Draft });
+        const theirs = createCourse("theirs", {
+          instructorId: createInstructor("other@example.com").id,
+        });
+        enroll(draft.id, IN_WEEK);
+        enroll(theirs.id, IN_WEEK);
+
+        expect(getNewEnrollmentCount(base.instructor.id, null, WEEK)).toBe(0);
+      });
+
+      it("scopes to a single course when one is given", () => {
+        const archived = createCourse("archived", {
+          status: schema.CourseStatus.Archived,
+        });
+        enroll(base.course.id, IN_WEEK);
+        enroll(archived.id, IN_WEEK);
+        enroll(archived.id, IN_WEEK, createStudent("x@example.com").id);
+
+        expect(getNewEnrollmentCount(base.instructor.id, archived.id, WEEK)).toBe(2);
+      });
+    });
+
+    describe("getTotalActiveStudents", () => {
+      it("counts distinct enrolled students across all time", () => {
+        const archived = createCourse("archived", {
+          status: schema.CourseStatus.Archived,
+        });
+        const second = createStudent("second@example.com");
+        enroll(base.course.id, "2020-01-01T00:00:00.000Z");
+        enroll(archived.id, IN_WEEK);
+        enroll(archived.id, IN_WEEK, second.id);
+
+        expect(getTotalActiveStudents(base.instructor.id, null)).toBe(2);
+        expect(getTotalActiveStudents(base.instructor.id, base.course.id)).toBe(1);
+      });
+
+      it("excludes draft courses and other instructors' courses", () => {
+        const draft = createCourse("draft", { status: schema.CourseStatus.Draft });
+        const theirs = createCourse("theirs", {
+          instructorId: createInstructor("other@example.com").id,
+        });
+        enroll(draft.id, IN_WEEK);
+        enroll(theirs.id, IN_WEEK);
+
+        expect(getTotalActiveStudents(base.instructor.id, null)).toBe(0);
+      });
+    });
+
+    describe("getRevenueByCountry", () => {
+      it("groups purchases in the window by country, sorted by revenue descending", () => {
+        purchase(base.course.id, 1000, IN_WEEK, "IN");
+        purchase(base.course.id, 2000, IN_WEEK, "US");
+        purchase(base.course.id, 2001, IN_WEEK, "US");
+        purchase(base.course.id, 1500, IN_WEEK, null);
+        purchase(base.course.id, 99999, BEFORE_WEEK, "DE");
+
+        expect(getRevenueByCountry(base.instructor.id, null, WEEK)).toEqual([
+          { country: "US", purchaseCount: 2, revenue: 4001, averagePrice: 2001 },
+          { country: "Unknown", purchaseCount: 1, revenue: 1500, averagePrice: 1500 },
+          { country: "IN", purchaseCount: 1, revenue: 1000, averagePrice: 1000 },
+        ]);
+      });
+
+      it("counts a team bulk purchase once at its full amount", () => {
+        teamPurchase(base.course.id, 50000, IN_WEEK, [IN_WEEK, IN_WEEK]);
+
+        expect(getRevenueByCountry(base.instructor.id, null, WEEK)).toEqual([
+          { country: "US", purchaseCount: 1, revenue: 50000, averagePrice: 50000 },
+        ]);
+      });
+
+      it("includes purchases exactly at the window's boundaries only", () => {
+        purchase(base.course.id, 1, "2026-06-08T11:59:59.999Z");
+        purchase(base.course.id, 10, WEEK.start);
+        purchase(base.course.id, 100, WEEK.end);
+        purchase(base.course.id, 1000, "2026-06-15T12:00:00.001Z");
+
+        expect(getRevenueByCountry(base.instructor.id, null, WEEK)).toEqual([
+          { country: "US", purchaseCount: 2, revenue: 110, averagePrice: 55 },
+        ]);
+      });
+
+      it("returns no rows when there are no sales, and excludes ineligible courses", () => {
+        const draft = createCourse("draft", { status: schema.CourseStatus.Draft });
+        const theirs = createCourse("theirs", {
+          instructorId: createInstructor("other@example.com").id,
+        });
+        purchase(draft.id, 700, IN_WEEK);
+        purchase(theirs.id, 800, IN_WEEK);
+
+        expect(getRevenueByCountry(base.instructor.id, null, WEEK)).toEqual([]);
+      });
+    });
+
+    describe("getEnrollmentTrend", () => {
+      it("returns one zero-filled entry per UTC day in a daily window", () => {
+        enroll(base.course.id, WEEK.start);
+        enroll(base.course.id, "2026-06-10T01:00:00.000Z", createStudent("a@example.com").id);
+        enroll(base.course.id, "2026-06-10T23:00:00.000Z", createStudent("b@example.com").id);
+        teamPurchase(base.course.id, 50000, IN_WEEK, [WEEK.end]);
+        enroll(base.course.id, "2026-06-15T12:00:00.001Z", createStudent("late@example.com").id);
+        enroll(base.course.id, BEFORE_WEEK, createStudent("c@example.com").id);
+
+        expect(getEnrollmentTrend(base.instructor.id, null, WEEK)).toEqual([
+          { bucketStart: "2026-06-08", count: 1 },
+          { bucketStart: "2026-06-09", count: 0 },
+          { bucketStart: "2026-06-10", count: 2 },
+          { bucketStart: "2026-06-11", count: 0 },
+          { bucketStart: "2026-06-12", count: 0 },
+          { bucketStart: "2026-06-13", count: 0 },
+          { bucketStart: "2026-06-14", count: 0 },
+          { bucketStart: "2026-06-15", count: 1 },
+        ]);
+      });
+
+      it("returns one zero-filled entry per ISO week, keyed by its Monday", () => {
+        // Wed 2026-05-20 → Mon 2026-06-15 touches the weeks of May 18, 25, Jun 1, 8, 15.
+        const window: AnalyticsWindow = {
+          start: "2026-05-20T00:00:00.000Z",
+          end: "2026-06-15T12:00:00.000Z",
+          bucket: "week",
+        };
+        enroll(base.course.id, "2026-05-24T23:59:59.999Z"); // Sunday → week of May 18
+        enroll(base.course.id, "2026-05-25T00:00:00.000Z", createStudent("a@example.com").id); // Monday
+        enroll(base.course.id, "2026-06-14T10:00:00.000Z", createStudent("b@example.com").id);
+        enroll(base.course.id, "2026-05-19T10:00:00.000Z", createStudent("c@example.com").id); // before start
+
+        expect(getEnrollmentTrend(base.instructor.id, null, window)).toEqual([
+          { bucketStart: "2026-05-18", count: 1 },
+          { bucketStart: "2026-05-25", count: 1 },
+          { bucketStart: "2026-06-01", count: 0 },
+          { bucketStart: "2026-06-08", count: 1 },
+          { bucketStart: "2026-06-15", count: 0 },
+        ]);
+      });
+
+      it("excludes draft courses and other instructors' courses", () => {
+        const draft = createCourse("draft", { status: schema.CourseStatus.Draft });
+        const theirs = createCourse("theirs", {
+          instructorId: createInstructor("other@example.com").id,
+        });
+        enroll(draft.id, IN_WEEK);
+        enroll(theirs.id, IN_WEEK);
+
+        const trend = getEnrollmentTrend(base.instructor.id, null, WEEK);
+        expect(trend.every((b) => b.count === 0)).toBe(true);
+      });
+    });
+
+    it("composes every metric into the dashboard's business health", () => {
+      purchase(base.course.id, 1000, "2026-06-01T00:00:00.000Z", "IN");
+      enroll(base.course.id, "2026-06-01T00:00:00.000Z");
+
+      const { businessHealth } = dashboard({ range: "30d" });
+
+      expect(businessHealth.revenue).toEqual({ total: 1000, saleCount: 1, averagePrice: 1000 });
+      expect(businessHealth.newEnrollments).toBe(1);
+      expect(businessHealth.totalActiveStudents).toBe(1);
+      expect(businessHealth.revenueByCountry).toEqual([
+        { country: "IN", purchaseCount: 1, revenue: 1000, averagePrice: 1000 },
+      ]);
+      expect(businessHealth.enrollmentTrend).toHaveLength(31);
+    });
+
+    it("keeps total active students fixed across ranges", () => {
+      enroll(base.course.id, "2020-01-01T00:00:00.000Z");
+
+      expect(dashboard({ range: "7d" }).businessHealth.totalActiveStudents).toBe(1);
+      expect(dashboard({ range: "all" }).businessHealth.totalActiveStudents).toBe(1);
     });
   });
 
