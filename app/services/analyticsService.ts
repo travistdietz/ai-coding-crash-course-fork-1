@@ -33,7 +33,7 @@ export type AnalyticsWindow = {
   bucket: AnalyticsBucket;
 };
 
-/** Per-range rules. `days: null` means the window starts at the earliest eligible course. */
+/** Per-range rules. `days` counts whole UTC days including today; `null` means since the earliest eligible course. */
 const RANGE_RULES: Record<
   AnalyticsRange,
   { days: number | null; bucket: AnalyticsBucket }
@@ -104,6 +104,11 @@ export function getInstructorDashboard(
   };
 }
 
+/**
+ * Windows are aligned to whole UTC days: "last N days" is the N calendar days
+ * ending today, so it starts at midnight UTC N−1 days ago and ends at `now`.
+ * "all" starts at midnight UTC on the earliest eligible course's creation day.
+ */
 function resolveWindow(
   range: AnalyticsRange,
   now: Date,
@@ -119,10 +124,11 @@ function resolveWindow(
       (min, c) => (c.createdAt < min ? c.createdAt : min),
       end
     );
-    return { start: earliest, end, bucket };
+    return { start: startOfUtcDay(new Date(earliest)).toISOString(), end, bucket };
   }
 
-  const start = new Date(now.getTime() - days * DAY_MS).toISOString();
+  const today = startOfUtcDay(now);
+  const start = new Date(today.getTime() - (days - 1) * DAY_MS).toISOString();
   return { start, end, bucket };
 }
 
@@ -273,10 +279,14 @@ function bucketStartsIn(window: AnalyticsWindow): string[] {
   return starts;
 }
 
-function startOfBucket(date: Date, bucket: AnalyticsBucket): Date {
-  const day = new Date(
+function startOfUtcDay(date: Date): Date {
+  return new Date(
     Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate())
   );
+}
+
+function startOfBucket(date: Date, bucket: AnalyticsBucket): Date {
+  const day = startOfUtcDay(date);
   if (bucket === "week") {
     const daysSinceMonday = (day.getUTCDay() + 6) % 7;
     day.setUTCDate(day.getUTCDate() - daysSinceMonday);

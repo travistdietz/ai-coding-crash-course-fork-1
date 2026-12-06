@@ -119,7 +119,7 @@ function teamPurchase(
   return bought;
 }
 
-/** 2026-06-08T12:00Z → 2026-06-15T12:00Z, i.e. the 7d window at NOW. */
+/** A hand-built window, 2026-06-08T12:00Z → 2026-06-15T12:00Z, with mid-day edges for boundary tests. */
 const WEEK: AnalyticsWindow = {
   start: "2026-06-08T12:00:00.000Z",
   end: "2026-06-15T12:00:00.000Z",
@@ -231,31 +231,36 @@ describe("analyticsService", () => {
         return dashboard({ range }).window;
       }
 
-      it("resolves 7d to the last 7 days in daily buckets", () => {
+      it("resolves 7d to the last 7 whole UTC days, including today, in daily buckets", () => {
         expect(windowFor("7d")).toEqual({
-          start: "2026-06-08T12:00:00.000Z",
+          start: "2026-06-09T00:00:00.000Z",
           end: "2026-06-15T12:00:00.000Z",
           bucket: "day",
         });
       });
 
-      it("resolves 30d to the last 30 days in daily buckets", () => {
+      it("resolves 30d to the last 30 whole UTC days in daily buckets", () => {
         expect(windowFor("30d")).toEqual({
-          start: "2026-05-16T12:00:00.000Z",
+          start: "2026-05-17T00:00:00.000Z",
           end: "2026-06-15T12:00:00.000Z",
           bucket: "day",
         });
       });
 
-      it("resolves 90d to the last 90 days in weekly buckets", () => {
+      it("resolves 90d to the last 90 whole UTC days in weekly buckets", () => {
         expect(windowFor("90d")).toEqual({
-          start: "2026-03-17T12:00:00.000Z",
+          start: "2026-03-18T00:00:00.000Z",
           end: "2026-06-15T12:00:00.000Z",
           bucket: "week",
         });
       });
 
-      it("resolves all to start at the earliest eligible course's creation, in weekly buckets", () => {
+      it("returns exactly one daily bucket per day in the range", () => {
+        expect(dashboard({ range: "7d" }).businessHealth.enrollmentTrend).toHaveLength(7);
+        expect(dashboard({ range: "30d" }).businessHealth.enrollmentTrend).toHaveLength(30);
+      });
+
+      it("resolves all to start at midnight UTC on the earliest eligible course's creation day, in weekly buckets", () => {
         createCourse("old-archived", {
           status: schema.CourseStatus.Archived,
           createdAt: "2025-02-01T09:30:00.000Z",
@@ -271,7 +276,7 @@ describe("analyticsService", () => {
         });
 
         expect(windowFor("all")).toEqual({
-          start: "2025-02-01T09:30:00.000Z",
+          start: "2025-02-01T00:00:00.000Z",
           end: "2026-06-15T12:00:00.000Z",
           bucket: "week",
         });
@@ -523,7 +528,7 @@ describe("analyticsService", () => {
       expect(businessHealth.revenueByCountry).toEqual([
         { country: "IN", purchaseCount: 1, revenue: 1000, averagePrice: 1000 },
       ]);
-      expect(businessHealth.enrollmentTrend).toHaveLength(31);
+      expect(businessHealth.enrollmentTrend).toHaveLength(30);
     });
 
     it("keeps total active students fixed across ranges", () => {
