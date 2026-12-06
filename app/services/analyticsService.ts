@@ -1,16 +1,13 @@
 import { and, asc, eq, inArray } from "drizzle-orm";
 import { db } from "~/db";
 import { courses, CourseStatus } from "~/db/schema";
+import { type AnalyticsRange } from "~/lib/analytics";
 
 // ─── Analytics Service ───
 // Instructor analytics. `getInstructorDashboard` is the composing entry point:
 // it resolves the scope (eligible courses, ownership, date window) and later
 // calls independent metric functions.
 // Uses positional parameters (project convention).
-
-export const ANALYTICS_RANGES = ["7d", "30d", "90d", "all"] as const;
-export type AnalyticsRange = (typeof ANALYTICS_RANGES)[number];
-export const DEFAULT_ANALYTICS_RANGE: AnalyticsRange = "30d";
 
 export type AnalyticsBucket = "day" | "week";
 
@@ -41,11 +38,6 @@ export class AnalyticsCourseNotFoundError extends Error {
     super("Course not found");
     this.name = "AnalyticsCourseNotFoundError";
   }
-}
-
-/** Parses a `range` search param, falling back to the default for anything invalid. */
-export function parseAnalyticsRange(value: string | null): AnalyticsRange {
-  return ANALYTICS_RANGES.find((r) => r === value) ?? DEFAULT_ANALYTICS_RANGE;
 }
 
 /**

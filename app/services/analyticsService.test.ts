@@ -15,9 +15,8 @@ vi.mock("~/db", () => ({
 import {
   getInstructorDashboard,
   AnalyticsCourseNotFoundError,
-  parseAnalyticsRange,
-  type AnalyticsRange,
 } from "./analyticsService";
+import { parseAnalyticsRange, type AnalyticsRange } from "~/lib/analytics";
 
 const NOW = new Date("2026-06-15T12:00:00.000Z");
 

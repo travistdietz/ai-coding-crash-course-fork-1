@@ -6,11 +6,13 @@ import { getCurrentUserId } from "~/lib/session";
 import { getUserById } from "~/services/userService";
 import {
   AnalyticsCourseNotFoundError,
-  ANALYTICS_RANGES,
   getInstructorDashboard,
+} from "~/services/analyticsService";
+import {
+  ANALYTICS_RANGES,
   parseAnalyticsRange,
   type AnalyticsRange,
-} from "~/services/analyticsService";
+} from "~/lib/analytics";
 import { UserRole } from "~/db/schema";
 import {
   Select,
