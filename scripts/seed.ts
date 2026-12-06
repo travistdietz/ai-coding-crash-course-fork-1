@@ -12,6 +12,7 @@ import {
   QuestionType,
   TeamMemberRole,
 } from "../app/db/schema";
+import { seedGeneratedData } from "./seed-generated";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -1913,6 +1914,28 @@ You've completed the Building REST APIs course. You now have the skills to build
     `Created 1 team with Bossy McBossface as admin, 1 team purchase, and ${seededCoupons.length} coupons (2 redeemed, 3 available).`
   );
 
+  // ─── Generated data for instructor analytics ───
+  // Added on top of the hand-written fixtures above; see seed-generated.ts.
+
+  const generatedCounts = sqlite.transaction(() =>
+    seedGeneratedData({
+      db,
+      now: new Date(),
+      instructors: { sarah: instructor1.id, marcus: instructor2.id },
+      categoryIds: Object.fromEntries(
+        Object.entries(catBySlug).map(([slug, c]) => [slug, c.id])
+      ),
+      existingCourses: [
+        { id: course1.id, popularity: 1.0 },
+        { id: course2.id, popularity: 0.9 },
+      ],
+    })
+  )();
+
+  console.log(
+    `Generated ${generatedCounts.courses} courses, ${generatedCounts.students} students, ${generatedCounts.enrollments} enrollments (${generatedCounts.completed} completed), ${generatedCounts.purchases} purchases, ${generatedCounts.progress} lesson progress rows, ${generatedCounts.quizAttempts} quiz attempts and ${generatedCounts.ratings} ratings.`
+  );
+
   console.log("\n✓ Seed complete!");
   console.log("  Users: 9 (1 admin, 2 instructors, 6 students)");
   console.log("  Categories: 5");
@@ -1925,6 +1948,7 @@ You've completed the Building REST APIs course. You now have the skills to build
   console.log("  Lesson comments: 15 (4 questions awaiting an answer)");
   console.log("  Purchases: 6 (5 individual + 1 team)");
   console.log("  Teams: 1 (with 5 coupons)");
+  console.log("  (Hand-written fixtures only; generated data is summarised above.)");
 }
 
 seed().catch(console.error);
